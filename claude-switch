@@ -26,7 +26,9 @@ set -euo pipefail
 SERVICE="Claude Code-credentials"
 ACCOUNT="${USER}"
 CLAUDE_JSON="${HOME}/.claude.json"
+LINUX_CREDENTIALS_JSON="${HOME}/.claude/.credentials.json"
 PROFILES_DIR="${HOME}/.claude/profiles"
+OS_NAME="$(uname -s)"
 
 mkdir -p "${PROFILES_DIR}"
 
@@ -37,16 +39,41 @@ require_jq() { command -v jq >/dev/null || die "jq não encontrado (brew install
 
 # Lê o JSON OAuth do Keychain. Retorna string vazia se não houver entrada.
 keychain_read() {
-  security find-generic-password -s "${SERVICE}" -a "${ACCOUNT}" -w 2>/dev/null || true
+  if [[ "${OS_NAME}" == "Linux" ]]; then
+    [[ -f "${LINUX_CREDENTIALS_JSON}" ]] || return 0
+    jq -c '.claudeAiOauth // empty' "${LINUX_CREDENTIALS_JSON}" 2>/dev/null || true
+  else
+    security find-generic-password -s "${SERVICE}" -a "${ACCOUNT}" -w 2>/dev/null || true
+  fi
 }
 
 keychain_write() {
   local creds="$1"
-  security add-generic-password -U -s "${SERVICE}" -a "${ACCOUNT}" -w "${creds}" >/dev/null
+  if [[ "${OS_NAME}" == "Linux" ]]; then
+    local tmp; tmp="$(mktemp)"
+    if [[ -f "${LINUX_CREDENTIALS_JSON}" ]]; then
+      jq --argjson credentials "${creds}" '.claudeAiOauth = $credentials' "${LINUX_CREDENTIALS_JSON}" > "${tmp}"
+    else
+      mkdir -p "${HOME}/.claude"
+      jq -n --argjson credentials "${creds}" '{claudeAiOauth: $credentials}' > "${tmp}"
+    fi
+    chmod 600 "${tmp}"
+    mv "${tmp}" "${LINUX_CREDENTIALS_JSON}"
+  else
+    security add-generic-password -U -s "${SERVICE}" -a "${ACCOUNT}" -w "${creds}" >/dev/null
+  fi
 }
 
 keychain_delete() {
-  security delete-generic-password -s "${SERVICE}" -a "${ACCOUNT}" >/dev/null 2>&1 || true
+  if [[ "${OS_NAME}" == "Linux" ]]; then
+    [[ -f "${LINUX_CREDENTIALS_JSON}" ]] || return 0
+    local tmp; tmp="$(mktemp)"
+    jq 'del(.claudeAiOauth)' "${LINUX_CREDENTIALS_JSON}" > "${tmp}"
+    chmod 600 "${tmp}"
+    mv "${tmp}" "${LINUX_CREDENTIALS_JSON}"
+  else
+    security delete-generic-password -s "${SERVICE}" -a "${ACCOUNT}" >/dev/null 2>&1 || true
+  fi
 }
 
 current_email() {
@@ -175,10 +202,12 @@ cmd_doctor() {
   check() { printf "  [%b] %s\n" "$1" "$2"; }
 
   # 1) macOS
-  if [[ "$(uname -s)" == "Darwin" ]]; then
+  if [[ "${OS_NAME}" == "Darwin" ]]; then
     check "${ok}" "macOS ($(sw_vers -productVersion 2>/dev/null || echo '?'))"
+  elif [[ "${OS_NAME}" == "Linux" ]]; then
+    check "${ok}" "Linux"
   else
-    check "${nok}" "sistema não é macOS ($(uname -s)) — script não funciona aqui"
+    check "${nok}" "sistema não suportado (${OS_NAME}) — script não funciona aqui"
     fail=1
   fi
 
@@ -190,10 +219,12 @@ cmd_doctor() {
   fi
 
   # 3) security CLI
-  if command -v security >/dev/null; then
-    check "${ok}" "security CLI"
-  else
-    check "${nok}" "security CLI ausente"; fail=1
+  if [[ "${OS_NAME}" == "Darwin" ]]; then
+    if command -v security >/dev/null; then
+      check "${ok}" "security CLI"
+    else
+      check "${nok}" "security CLI ausente"; fail=1
+    fi
   fi
 
   # 4) jq (obrigatório)
@@ -220,12 +251,24 @@ cmd_doctor() {
   # 7) credenciais no Keychain
   if [[ -n "$(keychain_read)" ]]; then
     if command -v jq >/dev/null && [[ -f "${CLAUDE_JSON}" ]]; then
-      check "${ok}" "credenciais no Keychain (conta ativa: $(current_email))"
+      if [[ "${OS_NAME}" == "Linux" ]]; then
+        check "${ok}" "credenciais em ${LINUX_CREDENTIALS_JSON} (conta ativa: $(current_email))"
+      else
+        check "${ok}" "credenciais no Keychain (conta ativa: $(current_email))"
+      fi
     else
-      check "${ok}" "credenciais no Keychain"
+      if [[ "${OS_NAME}" == "Linux" ]]; then
+        check "${ok}" "credenciais em ${LINUX_CREDENTIALS_JSON}"
+      else
+        check "${ok}" "credenciais no Keychain"
+      fi
     fi
   else
-    check "${warn}" "sem credenciais no Keychain — você está deslogado (faça login com 'claude' antes de 'save')"
+    if [[ "${OS_NAME}" == "Linux" ]]; then
+      check "${warn}" "sem credenciais em ${LINUX_CREDENTIALS_JSON} — você está deslogado (faça login com 'claude' antes de 'save')"
+    else
+      check "${warn}" "sem credenciais no Keychain — você está deslogado (faça login com 'claude' antes de 'save')"
+    fi
   fi
 
   # 8) profiles

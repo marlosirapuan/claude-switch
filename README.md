@@ -17,16 +17,16 @@ Cansativo se você troca várias vezes por dia (ex.: conta pessoal vs. conta da 
 
 ## Como funciona por baixo
 
-O Claude Code armazena o estado da conta em dois lugares no macOS:
+O Claude Code armazena o estado da conta em dois lugares:
 
 | O que | Onde |
 |---|---|
-| Tokens OAuth (access + refresh) | macOS Keychain — service `Claude Code-credentials`, account = `$USER` |
+| Tokens OAuth (access + refresh) | macOS Keychain — service `Claude Code-credentials`, account = `$USER`; Linux — `~/.claude/.credentials.json` |
 | Metadados da conta (`oauthAccount`, `userID`) | `~/.claude.json` |
 
-Um **profile** é só um JSON em `~/.claude/profiles/<nome>.json` contendo um snapshot dos dois. O comando `use` restaura o snapshot — grava os tokens de volta no Keychain e substitui `oauthAccount` + `userID` em `~/.claude.json`. O Claude Code refresca o access token sozinho se estiver vencido, então o navegador não precisa abrir de novo.
+Um **profile** é só um JSON em `~/.claude/profiles/<nome>.json` contendo um snapshot dos dois. O comando `use` restaura o snapshot — grava os tokens de volta no Keychain (macOS) ou em `~/.claude/.credentials.json` (Linux) e substitui `oauthAccount` + `userID` em `~/.claude.json`. O Claude Code refresca o access token sozinho se estiver vencido, então o navegador não precisa abrir de novo.
 
-Os tokens continuam protegidos pelo Keychain do macOS (a senha da sua conta libera o acesso), e os profiles ficam em arquivos locais que **você não deve versionar** — eles contêm refresh tokens válidos.
+Os tokens continuam protegidos pelo Keychain do macOS (a senha da sua conta libera o acesso). No Linux, os tokens ficam no arquivo local `~/.claude/.credentials.json`. Os profiles ficam em arquivos locais que **você não deve versionar** — eles contêm refresh tokens válidos.
 
 ## Pré-requisitos
 
@@ -34,9 +34,9 @@ Os tokens continuam protegidos pelo Keychain do macOS (a senha da sua conta libe
 
 | Requisito | Como verificar | Como instalar / resolver |
 |---|---|---|
-| **macOS** | `uname -s` → `Darwin` | Não rola em Linux/Windows — depende de Keychain |
+| **macOS ou Linux** | `uname -s` → `Darwin` ou `Linux` | Windows não é suportado |
 | **bash** | `command -v bash` | Já vem no macOS |
-| **`security` CLI** | `command -v security` | Já vem no macOS (parte do `Security.framework`) |
+| **`security` CLI (macOS)** | `command -v security` | Já vem no macOS (parte do `Security.framework`) |
 | **`jq`** | `jq --version` | `brew install jq` |
 
 ### Necessários pra ter o que gerenciar
@@ -70,6 +70,8 @@ Saída esperada quando tudo está OK:
 tudo ok pra rodar.
 ```
 
+No Linux, a linha de credenciais aponta para `~/.claude/.credentials.json` em vez do Keychain.
+
 Se aparecer `[falta]` em algum item obrigatório, o `doctor` sai com código de saída `1`. Itens marcados `[aviso]` não bloqueiam o script em si, mas indicam coisas que você vai precisar antes de usar `save` (ex.: não estar logado em nenhuma conta).
 
 O `install.sh` roda essas mesmas verificações antes de instalar.
@@ -85,6 +87,8 @@ cd ~/Developer/claude-switch
 ```
 
 > **Importante para usuários de fish**: o macOS guarda como "shell de login" o `/bin/bash` por padrão, mesmo se você abre o terminal direto no fish. Auto-detecção pode errar nesse caso — use `--shell=fish` explicitamente.
+>
+> **Importante para usuários Linux**: ao final da instalação, o script recarrega o shell automaticamente quando possível para disponibilizar `claude-switch` no terminal atual.
 
 O instalador:
 
@@ -131,7 +135,7 @@ Depois de `use`, é só rodar `claude` normalmente — já vai estar na conta ce
 ### Outros comandos
 
 ```bash
-claude-switch logout           # remove os tokens do Keychain (profiles ficam)
+claude-switch logout           # remove os tokens do Keychain/arquivo local (profiles ficam)
 claude-switch rm <nome>        # apaga um profile salvo
 claude-switch help             # mostra a ajuda
 ```
@@ -144,7 +148,7 @@ claude-switch help             # mostra a ajuda
 | `claude-switch use <nome>` | Ativa o profile `<nome>` (sem browser) |
 | `claude-switch list` (ou `ls`) | Lista todos os profiles e o e-mail de cada |
 | `claude-switch current` | Mostra qual conta está ativa agora |
-| `claude-switch logout` | Limpa os tokens do Keychain (não apaga profiles) |
+| `claude-switch logout` | Limpa os tokens do Keychain/arquivo local (não apaga profiles) |
 | `claude-switch rm <nome>` | Apaga o profile `<nome>` do disco |
 | `claude-switch doctor` | Verifica pré-requisitos e estado do ambiente |
 | `claude-switch help` | Mostra a ajuda |
@@ -178,6 +182,7 @@ claude-switch current
 ## Cuidados
 
 - **Não versione `~/.claude/profiles/`**. Os arquivos ali dentro contêm `refreshToken` válidos — quem tiver o arquivo loga como você. O `.gitignore` deste repositório já bloqueia, mas se você mover os profiles pra outro lugar, lembre disso.
+- **No Linux, não versione `~/.claude/.credentials.json`**. Esse arquivo também contém tokens válidos.
 - **Backup**: se você quiser passar uma conta pra outra máquina sua, copie o JSON do profile via canal seguro (AirDrop, scp). Não cole em chat/email.
 - **Refresh token expira**: eventualmente o refresh token vira (semanas/meses). Quando isso acontecer, `claude-switch use <nome>` ainda restaura o estado, mas o próximo `claude` vai pedir login pelo navegador. Aí você roda `claude-switch save <nome>` de novo pra atualizar o profile.
 - **Conta atual não salva**: se você der `use` em um profile sem ter salvado a conta atualmente ativa, o script avisa antes — você pode cancelar com Ctrl-C e dar `save` primeiro.
@@ -206,7 +211,7 @@ Isso remove só o binário em `~/.claude/bin/claude-switch`. Os profiles em `~/.
 
 **`jq não encontrado`** → `brew install jq`.
 
-**`sem credenciais ativas no Keychain`** ao dar `save` → você não está logado. Rode `claude` e faça login primeiro.
+**`sem credenciais ativas no Keychain`** ou **`sem credenciais ativas em ~/.claude/.credentials.json`** ao dar `save` → você não está logado. Rode `claude` e faça login primeiro.
 
 **`~/.claude.json não encontrado`** → você nunca rodou `claude` nessa máquina. Rode uma vez pra ele inicializar.
 

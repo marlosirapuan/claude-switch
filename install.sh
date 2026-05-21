@@ -15,6 +15,7 @@ SRC="${SRC_DIR}/claude-switch"
 BIN_DIR="${HOME}/.claude/bin"
 DEST="${BIN_DIR}/claude-switch"
 PROFILES_DIR="${HOME}/.claude/profiles"
+LINUX_CREDENTIALS_JSON="${HOME}/.claude/.credentials.json"
 
 # Parse flags
 FORCED_SHELL=""
@@ -39,10 +40,12 @@ die()   { printf '\033[1;31merro:\033[0m %s\n' "$*" >&2; exit 1; }
 info "verificando pré-requisitos"
 
 # 1.1) sistema operacional
-if [[ "$(uname -s)" != "Darwin" ]]; then
-  die "este script só funciona no macOS (detectei: $(uname -s)) — depende do 'security' CLI e do Keychain"
-fi
-printf '  [ok] macOS\n'
+OS_NAME="$(uname -s)"
+case "${OS_NAME}" in
+  Darwin) printf '  [ok] macOS\n' ;;
+  Linux) printf '  [ok] Linux\n' ;;
+  *) die "este script só funciona no macOS ou Linux (detectei: ${OS_NAME})" ;;
+esac
 
 # 1.2) bash
 if ! command -v bash >/dev/null; then
@@ -51,10 +54,12 @@ fi
 printf '  [ok] bash (%s)\n' "$(bash --version | head -1)"
 
 # 1.3) security CLI (sempre vem no macOS, mas validamos)
-if ! command -v security >/dev/null; then
-  die "'security' CLI ausente — instalação do macOS quebrada?"
+if [[ "${OS_NAME}" == "Darwin" ]]; then
+  if ! command -v security >/dev/null; then
+    die "'security' CLI ausente — instalação do macOS quebrada?"
+  fi
+  printf '  [ok] security CLI\n'
 fi
-printf '  [ok] security CLI\n'
 
 # 1.4) jq (obrigatório em runtime — sem ele o script não roda)
 if ! command -v jq >/dev/null; then
@@ -80,10 +85,16 @@ else
 fi
 
 # 1.7) credenciais no Keychain (necessárias pra 'save' inicial)
-if ! security find-generic-password -s "Claude Code-credentials" -a "${USER}" >/dev/null 2>&1; then
-  warn "sem credenciais ativas no Keychain — faça login com 'claude' antes do primeiro 'save'"
+if [[ "${OS_NAME}" == "Darwin" ]]; then
+  if ! security find-generic-password -s "Claude Code-credentials" -a "${USER}" >/dev/null 2>&1; then
+    warn "sem credenciais ativas no Keychain — faça login com 'claude' antes do primeiro 'save'"
+  else
+    printf '  [ok] credenciais no Keychain\n'
+  fi
+elif [[ ! -f "${LINUX_CREDENTIALS_JSON}" ]]; then
+  warn "sem credenciais ativas em ${LINUX_CREDENTIALS_JSON} — faça login com 'claude' antes do primeiro 'save'"
 else
-  printf '  [ok] credenciais no Keychain\n'
+  printf '  [ok] credenciais em %s\n' "${LINUX_CREDENTIALS_JSON}"
 fi
 
 
@@ -109,12 +120,15 @@ add_to_rc() {
 # Determina o shell:
 #   1) --shell=<x> manda (mais confiável; muitos usuários rodam fish a partir de bash/zsh).
 #   2) Senão, tenta $SHELL (reflete a sessão interativa).
-#   3) Senão, dscl (shell de login no nível do sistema).
+#   3) Senão, dscl (shell de login no nível do sistema, macOS).
 if [[ -n "${FORCED_SHELL}" ]]; then
   current_shell="${FORCED_SHELL}"
   info "shell informado via --shell: ${current_shell}"
 else
-  user_shell_path="$(dscl . -read "/Users/${USER}" UserShell 2>/dev/null | awk '{print $2}')"
+  user_shell_path=""
+  if [[ "${OS_NAME}" == "Darwin" ]]; then
+    user_shell_path="$(dscl . -read "/Users/${USER}" UserShell 2>/dev/null | awk '{print $2}')"
+  fi
   current_shell="$(basename "${SHELL:-${user_shell_path:-bash}}")"
   info "shell detectado: ${current_shell} (se estiver errado, rode novamente com --shell=fish|zsh|bash)"
 fi
@@ -158,3 +172,8 @@ próximos passos:
 
 doc completa: ${SRC_DIR}/claude-switch.md
 EOF
+
+if [[ "${OS_NAME}" == "Linux" && -t 0 && -t 1 && "${CLAUDE_SWITCH_SKIP_SHELL_RELOAD:-}" != "1" ]]; then
+  info "recarregando shell para disponibilizar claude-switch neste terminal"
+  exec "${current_shell}"
+fi
