@@ -277,6 +277,14 @@ cmd_doctor() {
   shopt -u nullglob
   check "${ok}" "profiles salvos: ${#files[@]} (em ${PROFILES_DIR})"
 
+  # 9) ANTHROPIC_API_KEY tem precedência sobre OAuth — se estiver definida,
+  #    o Claude Code ignora o Keychain e 'use' não muda nada na prática.
+  if [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
+    check "${warn}" "ANTHROPIC_API_KEY definida — tem precedência sobre OAuth; 'use' não terá efeito no Claude Code"
+  else
+    check "${ok}" "ANTHROPIC_API_KEY não definida (OAuth no comando)"
+  fi
+
   echo
   if [[ ${fail} -eq 0 ]]; then
     info "tudo ok pra rodar."

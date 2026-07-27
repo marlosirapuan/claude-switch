@@ -66,11 +66,14 @@ Saída esperada quando tudo está OK:
   [ok] /Users/marlos/.claude.json
   [ok] credenciais no Keychain (conta ativa: voce@exemplo.com)
   [ok] profiles salvos: 2 (em /Users/marlos/.claude/profiles)
+  [ok] ANTHROPIC_API_KEY não definida (OAuth no comando)
 
 tudo ok pra rodar.
 ```
 
 No Linux, a linha de credenciais aponta para `~/.claude/.credentials.json` em vez do Keychain.
+
+> **Sobre o check da `ANTHROPIC_API_KEY`**: essa variável tem precedência sobre as credenciais OAuth em ambos os sistemas. Se ela estiver exportada no seu shell, o Claude Code autentica por ela e **ignora o Keychain (macOS) ou o `~/.claude/.credentials.json` (Linux)** — ou seja, `claude-switch use <nome>` grava o profile corretamente mas não muda a conta que o Claude Code usa de fato. O `doctor` marca isso como `[aviso]` porque é um modo de falha silencioso. Se você precisa da key para scripts/SDK, carregue-a sob demanda (função de shell ou `direnv`) em vez de exportá-la globalmente.
 
 Se aparecer `[falta]` em algum item obrigatório, o `doctor` sai com código de saída `1`. Itens marcados `[aviso]` não bloqueiam o script em si, mas indicam coisas que você vai precisar antes de usar `save` (ex.: não estar logado em nenhuma conta).
 
