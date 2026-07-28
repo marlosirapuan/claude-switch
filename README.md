@@ -26,6 +26,12 @@ O Claude Code armazena o estado da conta em dois lugares:
 
 Um **profile** é só um JSON em `~/.claude/profiles/<nome>.json` contendo um snapshot dos dois. O comando `use` restaura o snapshot — grava os tokens de volta no Keychain (macOS) ou em `~/.claude/.credentials.json` (Linux) e substitui `oauthAccount` + `userID` em `~/.claude.json`. O Claude Code refresca o access token sozinho se estiver vencido, então o navegador não precisa abrir de novo.
 
+### Por que o `use` sincroniza antes de trocar
+
+O access token vale poucas horas, e o Claude Code **rotaciona o refresh token** a cada renovação: o token novo vai pro Keychain, o antigo deixa de valer. Um snapshot congelado envelhece — depois de algumas semanas o profile guarda um refresh token já consumido, e `use` acaba caindo no navegador.
+
+Por isso, antes de sobrescrever as credenciais, o `use` **re-salva os tokens da conta ativa no profile dela** (match por `accountUuid`, com fallback pro e-mail). Cada troca deixa os dois profiles atualizados. Se você passar muito tempo sem alternar, rode `claude-switch sync` de vez em quando pra atualizar o profile ativo sem trocar de conta.
+
 Os tokens continuam protegidos pelo Keychain do macOS (a senha da sua conta libera o acesso). No Linux, os tokens ficam no arquivo local `~/.claude/.credentials.json`. Os profiles ficam em arquivos locais que **você não deve versionar** — eles contêm refresh tokens válidos.
 
 ## Pré-requisitos
@@ -120,18 +126,37 @@ claude-switch save pessoal
 claude-switch logout
 claude               # abre o navegador, faz login na outra conta
 
-# 3) Salve a segunda conta como profile:
+# 3) Confirme que pegou a conta certa e salve como profile:
+claude-switch current
 claude-switch save trabalho
 ```
+
+> **Deslogue do claude.ai antes do passo 2.** Se o navegador ainda estiver autenticado na conta anterior, o OAuth reautoriza aquela sessão sem perguntar nada e você acaba salvando a mesma conta duas vezes. Faça logout em `https://claude.ai` (ou use uma janela anônima / outro perfil do navegador) antes de rodar `claude`. O `claude-switch current` no passo 3 confirma qual conta veio de fato.
 
 ### Uso recorrente (o que você vai fazer de fato)
 
 ```bash
 claude-switch use pessoal      # ativa a conta pessoal
 claude-switch use trabalho     # ativa a conta de trabalho
-claude-switch list             # lista profiles ('*' marca o ativo)
+claude-switch sync             # atualiza o profile da conta ativa com os tokens de agora
+claude-switch list             # lista profiles ('*' marca o ativo) + validade dos tokens
 claude-switch current          # mostra qual conta está logada agora
 ```
+
+O `list` mostra o estado dos tokens de cada profile:
+
+```
+* pessoal              voce@exemplo.com                 válido
+  trabalho             voce@empresa.com                 renovável
+  cliente-x            voce@cliente.com                 EXPIRADO
+```
+
+| Estado | Significado |
+|---|---|
+| `válido` | access token ainda vale — `use` é instantâneo |
+| `renovável` | access token venceu, mas o refresh token renova sem navegador |
+| `EXPIRADO` | refresh token também venceu — `use` vai cair no navegador; refaça o `save` depois de logar |
+| `formato antigo` | profile salvo antes do campo `refreshTokenExpiresAt` existir; pode estar vencido — refaça o `save` |
 
 Depois de `use`, é só rodar `claude` normalmente — já vai estar na conta certa.
 
@@ -148,8 +173,9 @@ claude-switch help             # mostra a ajuda
 | Comando | O que faz |
 |---|---|
 | `claude-switch save <nome>` | Salva a conta atualmente logada como profile `<nome>` |
-| `claude-switch use <nome>` | Ativa o profile `<nome>` (sem browser) |
-| `claude-switch list` (ou `ls`) | Lista todos os profiles e o e-mail de cada |
+| `claude-switch use <nome>` | Ativa o profile `<nome>` (sem browser); sincroniza o profile da conta ativa antes |
+| `claude-switch sync` | Atualiza o profile da conta ativa com os tokens atuais (sem trocar de conta) |
+| `claude-switch list` (ou `ls`) | Lista todos os profiles, o e-mail e a validade dos tokens de cada |
 | `claude-switch current` | Mostra qual conta está ativa agora |
 | `claude-switch logout` | Limpa os tokens do Keychain/arquivo local (não apaga profiles) |
 | `claude-switch rm <nome>` | Apaga o profile `<nome>` do disco |
@@ -172,9 +198,21 @@ claude-switch save trabalho
 
 **Logar em uma terceira conta:**
 ```bash
+# deslogue de claude.ai no navegador antes, senão o OAuth reusa a conta atual
 claude-switch logout
 claude              # navegador abre, loga na conta nova
+claude-switch current       # confirme que veio a conta certa
 claude-switch save cliente-x
+```
+
+**Recuperar um profile com token expirado:**
+```bash
+claude-switch list          # confirma qual está EXPIRADO
+# deslogue de claude.ai no navegador
+claude-switch logout
+claude                      # login na conta daquele profile
+claude-switch current       # confirme a conta
+claude-switch save trabalho # sobrescreve o profile com tokens vivos
 ```
 
 **Ver se você está na conta certa antes de mandar uma pergunta cara:**
@@ -187,7 +225,7 @@ claude-switch current
 - **Não versione `~/.claude/profiles/`**. Os arquivos ali dentro contêm `refreshToken` válidos — quem tiver o arquivo loga como você. O `.gitignore` deste repositório já bloqueia, mas se você mover os profiles pra outro lugar, lembre disso.
 - **No Linux, não versione `~/.claude/.credentials.json`**. Esse arquivo também contém tokens válidos.
 - **Backup**: se você quiser passar uma conta pra outra máquina sua, copie o JSON do profile via canal seguro (AirDrop, scp). Não cole em chat/email.
-- **Refresh token expira**: eventualmente o refresh token vira (semanas/meses). Quando isso acontecer, `claude-switch use <nome>` ainda restaura o estado, mas o próximo `claude` vai pedir login pelo navegador. Aí você roda `claude-switch save <nome>` de novo pra atualizar o profile.
+- **Refresh token expira**: o refresh token vale ~30 dias e é rotacionado a cada renovação. O `use` mantém o profile ativo fresco automaticamente, mas um profile que ficou meses parado vence — `list` e `doctor` marcam isso. Nesse caso `use` ainda restaura o estado, o `claude` pede login pelo navegador, e aí você roda `claude-switch save <nome>` pra recuperar o profile.
 - **Conta atual não salva**: se você der `use` em um profile sem ter salvado a conta atualmente ativa, o script avisa antes — você pode cancelar com Ctrl-C e dar `save` primeiro.
 
 ## Desinstalação
@@ -219,5 +257,11 @@ Isso remove só o binário em `~/.claude/bin/claude-switch`. Os profiles em `~/.
 **`~/.claude.json não encontrado`** → você nunca rodou `claude` nessa máquina. Rode uma vez pra ele inicializar.
 
 **`use` ativou o profile mas o Claude continua na conta antiga** → certifique-se de que o processo `claude` não estava aberto (ele só relê as credenciais ao iniciar). Saia e rode de novo.
+
+**`use` funciona, mas o Claude pede login no navegador toda vez** → o profile guarda um refresh token vencido ou já consumido. Rode `claude-switch list` (ou `doctor`) pra confirmar: profiles marcados `EXPIRADO` ou `formato antigo` precisam de um `save` novo depois do login. A partir daí o `use` mantém os tokens frescos sozinho.
+
+**`use` só imprimiu o aviso e não abriu o navegador** → é o comportamento esperado. O `use` apenas grava as credenciais; quem abre o navegador é o `claude` no próximo start (ou o `/login` dentro de uma sessão aberta).
+
+**Fiz login pra recuperar um profile, mas caí na conta errada** → o navegador ainda estava autenticado na conta anterior e o OAuth reautorizou aquela sessão sem perguntar. Deslogue em `https://claude.ai` (ou use uma janela anônima) e repita. Use `claude-switch current` pra conferir antes do `save` — comparar o e-mail é mais confiável que assumir qual conta o navegador escolheu.
 
 **Quero rodar comandos diferentes em sessões diferentes ao mesmo tempo (sem mexer no estado global)** → não dá com este script (o Claude Code lê de um único lugar). Pra esse caso, melhor usar perfis separados de macOS ou containers.

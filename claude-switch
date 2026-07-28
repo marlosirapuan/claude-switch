@@ -9,7 +9,8 @@
 # Uso:
 #   claude-switch save <nome>     # salva a conta atualmente logada como <nome>
 #   claude-switch use  <nome>     # troca pra esse profile (sem browser)
-#   claude-switch list            # lista profiles + email de cada
+#   claude-switch sync            # atualiza o profile da conta ativa com os tokens de agora
+#   claude-switch list            # lista profiles + email + validade dos tokens
 #   claude-switch current         # mostra qual conta está ativa
 #   claude-switch logout          # limpa credenciais (sem apagar profiles salvos)
 #   claude-switch rm   <nome>     # apaga um profile
@@ -20,6 +21,12 @@
 #   2) claude-switch logout && claude   # loga na conta B no browser
 #   3) logado na conta B:   claude-switch save pessoal
 #   4) daqui em diante:     claude-switch use trabalho | use pessoal
+#
+# Importante: o Claude Code rotaciona o refresh token a cada renovação (~8h) e
+# grava o novo no Keychain. Por isso 'use' re-salva as credenciais da conta ativa
+# no profile dela antes de trocar — sem isso o snapshot envelhece e vira login no
+# browser. Se você ficar semanas sem alternar, rode 'claude-switch sync' de vez em
+# quando pra manter o profile ativo fresco.
 
 set -euo pipefail
 
@@ -37,18 +44,27 @@ info() { printf '%s\n' "$*"; }
 
 require_jq() { command -v jq >/dev/null || die "jq não encontrado (brew install jq)"; }
 
-# Lê o JSON OAuth do Keychain. Retorna string vazia se não houver entrada.
+# Desembrulha o wrapper `{claudeAiOauth: {...}}` — no macOS o Keychain guarda o
+# objeto inteiro, no Linux só o interno. Profiles sempre guardam o interno.
+unwrap_creds() {
+  jq -c 'if type == "object" and has("claudeAiOauth") then .claudeAiOauth else . end'
+}
+
+# Lê o JSON OAuth (já desembrulhado). Retorna string vazia se não houver entrada.
 keychain_read() {
+  local raw
   if [[ "${OS_NAME}" == "Linux" ]]; then
     [[ -f "${LINUX_CREDENTIALS_JSON}" ]] || return 0
-    jq -c '.claudeAiOauth // empty' "${LINUX_CREDENTIALS_JSON}" 2>/dev/null || true
+    raw="$(cat "${LINUX_CREDENTIALS_JSON}" 2>/dev/null || true)"
   else
-    security find-generic-password -s "${SERVICE}" -a "${ACCOUNT}" -w 2>/dev/null || true
+    raw="$(security find-generic-password -s "${SERVICE}" -a "${ACCOUNT}" -w 2>/dev/null || true)"
   fi
+  [[ -n "${raw}" ]] || return 0
+  printf '%s' "${raw}" | unwrap_creds 2>/dev/null || true
 }
 
 keychain_write() {
-  local creds="$1"
+  local creds; creds="$(printf '%s' "$1" | unwrap_creds)"
   if [[ "${OS_NAME}" == "Linux" ]]; then
     local tmp; tmp="$(mktemp)"
     if [[ -f "${LINUX_CREDENTIALS_JSON}" ]]; then
@@ -60,7 +76,8 @@ keychain_write() {
     chmod 600 "${tmp}"
     mv "${tmp}" "${LINUX_CREDENTIALS_JSON}"
   else
-    security add-generic-password -U -s "${SERVICE}" -a "${ACCOUNT}" -w "${creds}" >/dev/null
+    security add-generic-password -U -s "${SERVICE}" -a "${ACCOUNT}" \
+      -w "$(jq -nc --argjson c "${creds}" '{claudeAiOauth: $c}')" >/dev/null
   fi
 }
 
@@ -83,6 +100,89 @@ current_email() {
 
 profile_path() { printf '%s/%s.json' "${PROFILES_DIR}" "$1"; }
 
+# Credenciais de um profile, desembrulhadas (aceita profiles no formato antigo,
+# que guardavam o wrapper `{claudeAiOauth: {...}}` do Keychain do macOS).
+profile_creds() { jq -c '.credentials' "$1" | unwrap_creds; }
+
+now_ms() { printf '%s000' "$(date +%s)"; }
+
+# Classifica um objeto de credenciais: ok | refresh | expired | unknown.
+#   ok      — access token ainda válido
+#   refresh — access expirado, mas o refresh token deve renovar sem browser
+#   expired — refresh token também expirou: login no browser é inevitável
+#   unknown — profile salvo antes do campo refreshTokenExpiresAt existir
+creds_status() {
+  jq -r --argjson now "$(now_ms)" '
+    if (.expiresAt // 0) > $now then "ok"
+    elif (.refreshTokenExpiresAt // null) == null then "unknown"
+    elif .refreshTokenExpiresAt > $now then "refresh"
+    else "expired" end' <<<"$1"
+}
+
+creds_status_label() {
+  case "$1" in
+    ok)      printf 'válido' ;;
+    refresh) printf 'renovável' ;;
+    expired) printf 'EXPIRADO' ;;
+    *)       printf 'formato antigo' ;;
+  esac
+}
+
+# Grava um profile de forma atômica a partir das credenciais + estado atual do
+# ~/.claude.json.
+write_profile() {
+  local name="$1" creds="$2"
+  local oauth_account user_id tmp
+  oauth_account="$(jq -c '.oauthAccount // null' "${CLAUDE_JSON}")"
+  user_id="$(jq -r '.userID // ""' "${CLAUDE_JSON}")"
+  tmp="$(mktemp)"
+  jq -n \
+    --argjson credentials "${creds}" \
+    --argjson oauthAccount "${oauth_account}" \
+    --arg userID "${user_id}" \
+    '{credentials: $credentials, oauthAccount: $oauthAccount, userID: $userID}' \
+    > "${tmp}"
+  chmod 600 "${tmp}"
+  mv "${tmp}" "$(profile_path "${name}")"
+}
+
+# Nome do profile que corresponde à conta ativa (match por accountUuid, com
+# fallback pro email). Vazio se nenhum bater.
+matching_profile() {
+  [[ -f "${CLAUDE_JSON}" ]] || return 0
+  local uuid email
+  uuid="$(jq -r '.oauthAccount.accountUuid // ""' "${CLAUDE_JSON}")"
+  email="$(jq -r '.oauthAccount.emailAddress // ""' "${CLAUDE_JSON}")"
+  shopt -s nullglob
+  local f
+  for f in "${PROFILES_DIR}"/*.json; do
+    local p_uuid p_email
+    p_uuid="$(jq -r '.oauthAccount.accountUuid // ""' "${f}")"
+    p_email="$(jq -r '.oauthAccount.emailAddress // ""' "${f}")"
+    if [[ -n "${uuid}" && "${p_uuid}" == "${uuid}" ]] \
+       || [[ -z "${uuid}" && -n "${email}" && "${p_email}" == "${email}" ]]; then
+      basename "${f}" .json
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+}
+
+# Re-salva as credenciais da conta ativa no profile dela. É isto que impede o
+# snapshot de envelhecer: o Claude Code rotaciona o refresh token a cada
+# renovação, e o token antigo guardado no profile deixa de servir.
+# Ecoa o nome do profile atualizado; retorna 1 se não houver o que sincronizar.
+sync_active_profile() {
+  local creds; creds="$(keychain_read)"
+  [[ -n "${creds}" ]] || return 1
+  [[ -f "${CLAUDE_JSON}" ]] || return 1
+  local name; name="$(matching_profile)"
+  [[ -n "${name}" ]] || return 1
+  write_profile "${name}" "${creds}"
+  printf '%s' "${name}"
+}
+
 cmd_current() {
   require_jq
   local creds email
@@ -91,7 +191,7 @@ cmd_current() {
   if [[ -z "${creds}" ]]; then
     info "ativo: ${email} (sem credenciais no Keychain — você está deslogado)"
   else
-    info "ativo: ${email}"
+    info "ativo: ${email} [token $(creds_status_label "$(creds_status "${creds}")")]"
   fi
 }
 
@@ -102,18 +202,23 @@ cmd_save() {
   [[ -n "${creds}" ]] || die "sem credenciais ativas no Keychain — faça login antes (claude)"
   [[ -f "${CLAUDE_JSON}" ]] || die "~/.claude.json não encontrado"
 
-  local oauth_account user_id
-  oauth_account="$(jq -c '.oauthAccount // null' "${CLAUDE_JSON}")"
-  user_id="$(jq -r '.userID // ""' "${CLAUDE_JSON}")"
-
-  jq -n \
-    --argjson credentials "${creds}" \
-    --argjson oauthAccount "${oauth_account}" \
-    --arg userID "${user_id}" \
-    '{credentials: $credentials, oauthAccount: $oauthAccount, userID: $userID}' \
-    > "$(profile_path "${name}")"
+  write_profile "${name}" "${creds}"
 
   info "salvo profile '${name}' ($(jq -r '.oauthAccount.emailAddress // "?"' "$(profile_path "${name}")"))"
+}
+
+cmd_sync() {
+  require_jq
+  local name
+  if name="$(sync_active_profile)"; then
+    info "profile '${name}' atualizado com as credenciais atuais ($(current_email))"
+  else
+    local creds; creds="$(keychain_read)"
+    if [[ -z "${creds}" ]]; then
+      die "sem credenciais ativas — nada pra sincronizar"
+    fi
+    die "a conta atual ($(current_email)) não corresponde a nenhum profile — use 'claude-switch save <nome>'"
+  fi
 }
 
 cmd_use() {
@@ -122,28 +227,36 @@ cmd_use() {
   local p; p="$(profile_path "${name}")"
   [[ -f "${p}" ]] || die "profile '${name}' não existe — use 'claude-switch list'"
 
-  # Avisa se vai sobrescrever uma conta ainda não salva como profile.
+  # Antes de sobrescrever: preserva os tokens da conta ativa no profile dela.
+  # Se ela não tem profile, avisa que a sessão vai embora.
   local current_creds; current_creds="$(keychain_read)"
   if [[ -n "${current_creds}" ]]; then
-    local cur_email; cur_email="$(current_email)"
-    local found=""
-    for f in "${PROFILES_DIR}"/*.json; do
-      [[ -f "${f}" ]] || continue
-      if [[ "$(jq -r '.oauthAccount.emailAddress // ""' "${f}")" == "${cur_email}" ]]; then
-        found="$(basename "${f}" .json)"
-        break
-      fi
-    done
-    if [[ -z "${found}" ]]; then
-      printf "aviso: a conta atual (%s) não está salva em nenhum profile.\n" "${cur_email}" >&2
+    local synced
+    if synced="$(sync_active_profile)"; then
+      [[ "${synced}" == "${name}" ]] || info "profile '${synced}' sincronizado antes da troca"
+    else
+      printf "aviso: a conta atual (%s) não está salva em nenhum profile.\n" "$(current_email)" >&2
       printf "       digite 'y' pra continuar e perder a sessão, ou Ctrl-C pra cancelar: " >&2
       read -r reply
       [[ "${reply}" == "y" || "${reply}" == "Y" ]] || die "abortado"
     fi
   fi
 
-  local creds; creds="$(jq -c '.credentials' "${p}")"
+  local creds; creds="$(profile_creds "${p}")"
   [[ "${creds}" != "null" ]] || die "profile '${name}' não tem credenciais"
+
+  local status; status="$(creds_status "${creds}")"
+  case "${status}" in
+    expired)
+      printf "aviso: o refresh token do profile '%s' expirou — o Claude Code vai pedir login no browser.\n" "${name}" >&2
+      printf "       depois de logar, rode: claude-switch save %s\n" "${name}" >&2
+      ;;
+    unknown)
+      printf "aviso: profile '%s' está em formato antigo e pode ter tokens vencidos.\n" "${name}" >&2
+      printf "       se pedir login no browser, rode depois: claude-switch save %s\n" "${name}" >&2
+      ;;
+  esac
+
   keychain_write "${creds}"
 
   # Substitui .oauthAccount e .userID dentro de ~/.claude.json (preservando o resto).
@@ -170,12 +283,13 @@ cmd_list() {
     return
   fi
   for f in "${files[@]}"; do
-    local name email mark
+    local name email mark status
     name="$(basename "${f}" .json)"
     email="$(jq -r '.oauthAccount.emailAddress // "?"' "${f}")"
     mark=" "
     [[ -n "${has_creds}" && "${email}" == "${cur_email}" ]] && mark="*"
-    printf '%s %-20s %s\n' "${mark}" "${name}" "${email}"
+    status="$(creds_status_label "$(creds_status "$(profile_creds "${f}")")")"
+    printf '%s %-20s %-32s %s\n' "${mark}" "${name}" "${email}" "${status}"
   done
 }
 
@@ -277,6 +391,22 @@ cmd_doctor() {
   shopt -u nullglob
   check "${ok}" "profiles salvos: ${#files[@]} (em ${PROFILES_DIR})"
 
+  # 8.1) tokens vencidos nos profiles — a causa nº1 de 'use' cair no browser.
+  if command -v jq >/dev/null; then
+    local f st
+    for f in "${files[@]}"; do
+      st="$(creds_status "$(profile_creds "${f}")")"
+      case "${st}" in
+        expired)
+          check "${warn}" "profile '$(basename "${f}" .json)': refresh token expirado — 'use' vai pedir login; refaça o save depois"
+          ;;
+        unknown)
+          check "${warn}" "profile '$(basename "${f}" .json)': formato antigo (sem refreshTokenExpiresAt) — pode pedir login; refaça o save"
+          ;;
+      esac
+    done
+  fi
+
   # 9) ANTHROPIC_API_KEY tem precedência sobre OAuth — se estiver definida,
   #    o Claude Code ignora o Keychain e 'use' não muda nada na prática.
   if [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
@@ -301,6 +431,7 @@ case "${1:-help}" in
   current) shift; cmd_current "$@" ;;
   save)    shift; cmd_save    "$@" ;;
   use)     shift; cmd_use     "$@" ;;
+  sync)    shift; cmd_sync    "$@" ;;
   list|ls) shift; cmd_list    "$@" ;;
   logout)  shift; cmd_logout  "$@" ;;
   rm)      shift; cmd_rm      "$@" ;;
